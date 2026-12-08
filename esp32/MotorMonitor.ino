@@ -4,20 +4,31 @@
    ECE 480 Team 15  |  MSU E-RESILIENCY Lab
   ============================================================================
    Hardware
-     GPIO34 (ADC1_CH6)  <- SCT-013-005 current sensor (5 A : 1 V), biased to 1.65 V
-     GPIO35 (ADC1_CH7)  <- ZMPT101B voltage sensor module,        biased to ~1.65 V
-     Both sensors' outputs must sit on a ~1.65 V DC level (ADC counts ~2048).
+     GPIO34 (ADC1_CH6)  <- current sensor:
+                             SENSOR_WCS1800 : WCS1800 Hall module
+     GPIO35 (ADC1_CH7)  <- ZMPT101B voltage sensor module, biased to ~1.65 V
+     Both outputs must sit on a ~1.65 V DC level (ADC counts ~2048).
 
    What it does
      * Samples both channels at 2 kS/s (hardware timer + dedicated task, core 1)
      * Computes RMS current/voltage, real power, power factor, crest factor,
        harmonics and mechanical sidebands once per 166 ms window
+     * FFT of the current waveform (1024 points, 1.95 Hz bins) once per second:
+       spectrum, strongest non-harmonic peak, spectral noise floor, plus waveform
+       peak and asymmetry. The dashboard shows the live waveform and spectrum.
      * Learns a "healthy" baseline in the first 2 minutes of running
      * Flags Warning / Fault with persistence (no false alarms from a blip)
      * Optional teach mode: record a fault condition once, and the monitor
        names it when it sees it again (tiny nearest-centroid classifier)
      * Creates its own WiFi network. Phone: join the network below, then open
        http://192.168.4.1
+     * Optional PC link (runtime switch on the dashboard, serial 'p', or
+       /api/cmd?c=pclink&on=1). While it is on:
+         ESP32 -> PC : /api/pcfeed  = status + newest FFT spectrum (logger / trainer)
+         PC -> ESP32 : /api/pred    = random-forest label + confidence, shown on
+                                      the dashboard (display only: it does not
+                                      change the Warning / Fault decisions)
+       The switch is saved in flash. With it off, /api/pcfeed and /api/pred refuse.
 
    Arduino IDE setup
      Board: "ESP32 Dev Module"  (Espressif "esp32" core 2.0.x or 3.x)
@@ -36,10 +47,33 @@
 #include "esp_timer.h"
 
 // ---------------------------- user settings ---------------------------------
-static const int   PIN_I   = 34;                 // SCT-013-005 (current)
+static const int   PIN_I   = 34;                 // current sensor (WCS1800 or SCT-013)
 static const int   PIN_V   = 35;                 // ZMPT101B   (voltage)
 static const char* AP_SSID = "MotorMonitor-T15"; // WiFi network the ESP32 creates
 static const char* AP_PASS = "motor-t15";        // at least 8 characters
+
+// Current sensor: SENSOR_WCS1800 (Hall module, analog waveform) or SENSOR_SCT013 (clamp CT)
+#define SENSOR_SCT013   1
+#define SENSOR_WCS1800  2
+#define CURRENT_SENSOR  SENSOR_WCS1800
+
+// WCS1800 settings. Calibrate on the web page afterwards.
+#define WCS_VCC_V        5.0f   // supply you wired the module to (3.3 or 5.0)
+#define WCS_DIVIDER      0.5556f   // OUT -> pin divider ratio: none = 1.0, 10k/20k = 0.667
+#define WCS_MV_PER_A_5V  66.0f  // datasheet gives 60..72 mV/A at 5 V (sellers say 33..66)
+#define CT_TURNS         2      // passes of the conductor through the sensor hole
+#define ADC_OVERSAMPLE   4     // ADC reads averaged per sample (WCS1800 only); lower it
+                                // to 2 if "Missed samples" on the web page counts up
+
+// Use the FFT / waveform-shape features (asymmetry, spectral noise floor, spectral peak)
+// in the Warning/Fault score and in the teach-mode classifier?
+//   0 = measured, shown and logged only (safe until you have recorded real data)
+//   1 = also used for alarms and fault naming
+#define FFT_IN_DECISIONS 0
+
+// PC link (see header). Default for the very first boot; after that the dashboard switch is remembered.
+#define PC_LINK_DEFAULT     0      // 0 = off, 1 = on
+#define PC_PRED_STALE_MS    5000   // PC prediction older than this is shown as "PC not sending"
 // ----------------------------------------------------------------------------
 
 // =============================================================================
@@ -58,8 +92,36 @@ static const char* AP_PASS = "motor-t15";        // at least 8 characters
 // =============================================================================
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+// Fallbacks so the core also compiles stand-alone (host tests); the sketch defines these above.
+#ifndef SENSOR_SCT013
+#define SENSOR_SCT013 1
+#define SENSOR_WCS1800 2
+#endif
+#ifndef CURRENT_SENSOR
+#define CURRENT_SENSOR SENSOR_WCS1800
+#endif
+#ifndef WCS_VCC_V
+#define WCS_VCC_V 3.3f
+#endif
+#ifndef WCS_DIVIDER
+#define WCS_DIVIDER 1.0f
+#endif
+#ifndef WCS_MV_PER_A_5V
+#define WCS_MV_PER_A_5V 66.0f
+#endif
+#ifndef CT_TURNS
+#define CT_TURNS 1
+#endif
+#ifndef ADC_OVERSAMPLE
+#define ADC_OVERSAMPLE 4
+#endif
+#ifndef FFT_IN_DECISIONS
+#define FFT_IN_DECISIONS 0
+#endif
 
 namespace mm {
 
@@ -86,18 +148,23 @@ constexpr int   WARN_HOLD_EPOCHS= 30;       // Warning held this long -> Fault (
 constexpr int   RECOVER_EPOCHS  = 10;       // time back in band before returning to Normal (s)
 constexpr float SUPPLY_BAND     = 0.07f;    // |Vrms - baseline| / baseline flagged as supply event
 
-constexpr int   NF       = 7;               // number of features
+constexpr int   NF_BASE  = 7;               // time-domain / Goertzel features (original set)
+constexpr int   NF       = 10;              // + waveform asymmetry, spectral noise floor, spectral peak
+constexpr bool  FFT_DECIDE = (FFT_IN_DECISIONS != 0);
+constexpr int   NF_DECIDE  = FFT_DECIDE ? NF : NF_BASE;   // features used for score + classifier
 constexpr int   NCLASS   = 4;               // learnable fault patterns
 constexpr int   HIST_N   = 600;             // history length (1 record per second)
 constexpr int   EVT_N    = 16;              // event log length
 constexpr int   EVT_MSG_LEN = 96;           // event / status message length
 
-enum Feat : uint8_t { F_IRMS = 0, F_PWR, F_PF, F_CREST, F_THD, F_SIDE, F_RIPPLE };
+enum Feat : uint8_t { F_IRMS = 0, F_PWR, F_PF, F_CREST, F_THD, F_SIDE, F_RIPPLE,
+                      F_ASYM, F_NOISE, F_SPKR };
 enum State : uint8_t { ST_IDLE = 0, ST_STARTING, ST_LEARNING, ST_NORMAL, ST_WARNING, ST_FAULT };
 
 static const char* const FEAT_NAME[NF] = {
   "Current", "Real power", "Power factor", "Waveform shape", "Harmonic distortion",
-  "Mechanical sidebands", "Current ripple"};
+  "Mechanical sidebands", "Current ripple", "Waveform asymmetry", "Spectral noise floor",
+  "Spectral peak"};
 static const char* const CLASS_NAME[NCLASS] = {
   "Overload", "Airflow blocked", "Misalignment", "Other fault"};
 static const char* const STATE_NAME[6] = {
@@ -105,25 +172,45 @@ static const char* const STATE_NAME[6] = {
 
 // Minimum sigma per feature so a very steady baseline does not make tiny
 // changes look huge:  sigma_eff = max(sigma, FLOOR_REL*|mean|, FLOOR_ABS)
-static const float FLOOR_REL[NF] = {0.02f, 0.03f, 0.015f, 0.02f, 0.0f,  0.0f,  0.0f};
-static const float FLOOR_ABS[NF] = {0.01f, 0.50f, 0.010f, 0.02f, 0.010f, 0.004f, 0.004f};
+static const float FLOOR_REL[NF] = {0.02f, 0.03f, 0.015f, 0.02f, 0.0f,  0.0f,  0.0f,   0.0f,  0.10f, 0.15f};
+static const float FLOOR_ABS[NF] = {0.01f, 0.50f, 0.010f, 0.02f, 0.010f, 0.004f, 0.004f, 0.02f, 0.005f, 0.004f};
 
 // Default scale factors (ADC counts -> amps / volts).  Replace by calibrating
 // against a plug-in power meter (web page -> Calibration).
+#if CURRENT_SENSOR == SENSOR_WCS1800
+// WCS1800: output = VCC/2 + sensitivity * I, sensitivity scales with VCC (ratiometric) and with the
+// number of conductor turns through the hole. Datasheet values vary (60..72 mV/A at 5 V): calibrate.
+constexpr float DEFAULT_I_SCALE = (3.3f / 4095.0f) /
+    (WCS_DIVIDER * (WCS_MV_PER_A_5V * 0.001f) * (WCS_VCC_V / 5.0f) * (float)CT_TURNS);
+constexpr int   ADC_OS = ADC_OVERSAMPLE < 1 ? 1 : ADC_OVERSAMPLE;   // reads averaged per sample
+#else
 constexpr float DEFAULT_I_SCALE = (3.3f / 4095.0f) * 5.0f;  // SCT-013-005: 5 A = 1 V
+constexpr int   ADC_OS = 1;
+#endif
 constexpr float DEFAULT_V_SCALE = 0.12f;                    // V per count (ZMPT101B, pot dependent)
 
+// FFT / waveform capture
+constexpr int   NFFT          = 1024;      // FFT length: 0.512 s, 1.95 Hz bins
+constexpr int   WAVE_N        = 200;       // waveform snapshot length (0.1 s = 6 mains cycles)
+constexpr float SPEC_MAX_HZ   = 500.0f;    // spectrum kept / searched up to this frequency
+constexpr int   NSPEC         = (int)(SPEC_MAX_HZ * NFFT / FS) + 1;   // bins 0..500 Hz
+constexpr int   EXCL_BINS     = 4;         // bins masked either side of each mains harmonic
+constexpr float SPEC_MIN_HZ   = 10.0f;     // ignore below this (drift / DC leakage)
+constexpr float SPEC_MIN_AMP_A= 0.02f;     // fundamental below this (A rms) = no valid spectrum
+
 // ------------------------------ Data structures -----------------------------
-struct Cal { float iScale; float vScale; uint8_t calibrated; uint8_t pad[3]; };
+struct Cal { float iScale; float vScale; uint8_t calibrated; uint8_t sensor; uint8_t pad[2]; };
 struct Baseline { uint8_t valid; uint8_t pad[3]; float mu[NF]; float sig[NF]; float vMean; uint16_t n; uint16_t pad2; };
 struct ClassRec { uint8_t valid; uint8_t pad; uint16_t n; float c[NF]; };
 struct Persist { uint32_t magic; Cal cal; Baseline base; ClassRec cls[NCLASS]; };
-constexpr uint32_t PERSIST_MAGIC = 0x4D4D5431;  // "MMT1"
+constexpr uint32_t PERSIST_MAGIC = 0x4D4D5432;  // "MMT2" (new feature set: old saved baselines are ignored)
 
 struct Status {
   uint32_t t;                       // seconds since start (epoch counter)
   uint8_t  state;
   float    irms, vrms, pwr, pf, crest, thd, side, ripple, freq;
+  float    ipk, asym, noiseRel, spkRel, spkHz;   // waveform peak (A), asymmetry, FFT noise floor / peak (x fundamental), peak Hz
+  uint8_t  specOk;                  // 1 when the FFT result is valid
   float    devPct;                  // current deviation from baseline (%)
   float    score;                   // multi-feature anomaly score
   float    health;                  // 0..100, -1 if not monitoring
@@ -141,7 +228,7 @@ struct Status {
   uint32_t overruns;
   char     msg[96];
 };
-struct HistRec { uint32_t t; float x[NF]; float v; float score; uint8_t st; };
+struct HistRec { uint32_t t; float x[NF]; float v; float score; uint8_t st; uint16_t pkmA; uint16_t spkHz10; };
 struct Evt { uint32_t t; uint8_t from, to; char msg[EVT_MSG_LEN]; };
 
 // ------------------------------- DSP helpers --------------------------------
@@ -179,6 +266,87 @@ struct Goertzel {
 //   7     : 120 Hz, 8: 180 Hz, 9: 300 Hz  (2nd, 3rd, 5th harmonics)
 static const int GBINS[10] = {4, 5, 6, 10, 14, 15, 16, 20, 30, 50};
 
+// ------------------------------ FFT / spectrum -------------------------------
+struct SpecResult {
+  float   amp[NSPEC];     // A rms per bin; bin k is at k * df Hz
+  float   df;             // bin spacing (Hz)
+  float   fund, fundHz;   // mains-frequency component: A rms, Hz
+  float   noiseRel;       // non-harmonic spectral level (10..500 Hz) / fundamental
+  float   spkRel;         // strongest non-harmonic peak / fundamental
+  float   spkHz;          // frequency of that peak
+  uint8_t valid;
+};
+struct SpecWork {         // scratch for analyzeSpectrum (about 16 KB, allocate once on the heap)
+  float re[NFFT], im[NFFT], win[NFFT], cs[NFFT / 2], sn[NFFT / 2];
+  float wsum; bool init;
+};
+
+// Hann-windowed FFT of NFFT DC-removed current samples (ADC counts).  Keeps the spectrum up to
+// 500 Hz in amperes, and extracts: the mains component, the strongest peak that is NOT a mains
+// harmonic, and the broadband non-harmonic level (both relative to the mains component).
+inline void analyzeSpectrum(const float* x, float iScale, float mainsHz, SpecWork* w, SpecResult* r) {
+  const float df = FS / (float)NFFT;
+  if (!w->init) {
+    float s = 0;
+    for (int n = 0; n < NFFT; n++) { w->win[n] = 0.5f - 0.5f * cosf(6.2831853f * (float)n / (float)NFFT); s += w->win[n]; }
+    for (int k = 0; k < NFFT / 2; k++) { const float a = 6.2831853f * (float)k / (float)NFFT; w->cs[k] = cosf(a); w->sn[k] = -sinf(a); }
+    w->wsum = s; w->init = true;
+  }
+  float mean = 0;
+  for (int n = 0; n < NFFT; n++) mean += x[n];
+  mean /= (float)NFFT;
+  for (int n = 0; n < NFFT; n++) { w->re[n] = (x[n] - mean) * w->win[n]; w->im[n] = 0.0f; }
+  // bit-reversal permutation
+  for (int i = 1, j = 0; i < NFFT; i++) {
+    int bit = NFFT >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const float tr = w->re[i]; w->re[i] = w->re[j]; w->re[j] = tr;
+                 const float ti = w->im[i]; w->im[i] = w->im[j]; w->im[j] = ti; }
+  }
+  // radix-2 butterflies
+  for (int len = 2; len <= NFFT; len <<= 1) {
+    const int half = len >> 1, step = NFFT / len;
+    for (int i = 0; i < NFFT; i += len) {
+      for (int k = 0; k < half; k++) {
+        const float wr = w->cs[k * step], wi = w->sn[k * step];
+        const int a = i + k, b = a + half;
+        const float tr = w->re[b] * wr - w->im[b] * wi;
+        const float ti = w->re[b] * wi + w->im[b] * wr;
+        w->re[b] = w->re[a] - tr; w->im[b] = w->im[a] - ti;
+        w->re[a] += tr;           w->im[a] += ti;
+      }
+    }
+  }
+  const float k0 = iScale * 2.0f / w->wsum * 0.70710678f;     // |X| -> A rms of a sine at the bin
+  r->df = df;
+  r->amp[0] = 0.0f;
+  for (int k = 1; k < NSPEC; k++) r->amp[k] = sqrtf(w->re[k] * w->re[k] + w->im[k] * w->im[k]) * k0;
+
+  if (mainsHz < 40.0f || mainsHz > 70.0f) mainsHz = 60.0f;
+  const int kf = (int)(mainsHz / df + 0.5f);
+  int kb = kf; float fa = 0;
+  for (int k = kf - 2; k <= kf + 2; k++) if (k >= 1 && k < NSPEC && r->amp[k] > fa) { fa = r->amp[k]; kb = k; }
+  r->fund = fa; r->fundHz = (float)kb * df;
+  r->noiseRel = r->spkRel = r->spkHz = 0.0f; r->valid = 0;
+  if (fa < SPEC_MIN_AMP_A) return;
+
+  const int kLo = (int)ceilf(SPEC_MIN_HZ / df);
+  float acc = 0, pk = 0; int pkb = kLo;
+  for (int k = kLo; k < NSPEC; k++) {
+    const float f = (float)k * df;
+    const int hn = (int)(f / mainsHz + 0.5f);                  // nearest mains harmonic
+    if (hn >= 1 && fabsf(f - (float)hn * mainsHz) <= (float)EXCL_BINS * df) continue;
+    const float a = r->amp[k];
+    acc += a * a;
+    if (a > pk) { pk = a; pkb = k; }
+  }
+  r->noiseRel = sqrtf(acc / 1.5f) / fa;                       // 1.5 = Hann noise bandwidth in bins
+  r->spkRel   = pk / fa;
+  r->spkHz    = (float)pkb * df;
+  r->valid    = 1;
+}
+
 // --------------------------------- Monitor ----------------------------------
 class Monitor {
  public:
@@ -196,7 +364,13 @@ class Monitor {
     pst.magic = PERSIST_MAGIC;
     pst.cal.iScale = DEFAULT_I_SCALE;
     pst.cal.vScale = DEFAULT_V_SCALE;
+    pst.cal.sensor = (uint8_t)CURRENT_SENSOR;
     st.label = -1; st.recSlot = -1; st.health = -1;
+    memset(&spec, 0, sizeof(spec));
+    if (!mem) {                                   // sample history for the FFT and the waveform view
+      mem = (float*)calloc((size_t)(2 * NFFT + 3 * WAVE_N), sizeof(float));
+      if (mem) { ring = mem; fftIn = mem + NFFT; vring = mem + 2 * NFFT; waveI = vring + WAVE_N; waveV = waveI + WAVE_N; }
+    }
     lpI.design(LP_CUTOFF_HZ, FS);
     lpV.design(LP_CUTOFF_HZ, FS);
     for (int i = 0; i < 10; i++) gz[i].init(GBINS[i]);
@@ -208,6 +382,7 @@ class Monitor {
   bool load(const Persist& p) {
     if (p.magic != PERSIST_MAGIC) return false;
     if (!(p.cal.iScale > 0 && p.cal.vScale > 0)) return false;
+    if (p.cal.sensor != (uint8_t)CURRENT_SENSOR) return false;   // saved for a different current sensor
     pst = p;
     updateStatusFlags();
     return true;
@@ -215,8 +390,9 @@ class Monitor {
 
   // ---- called once per sample pair (from the sampler task) -----------------
   // Returns true when a full 1-second epoch is ready -> call processEpoch().
-  bool pushSample(uint16_t rawI, uint16_t rawV) {
-    const float xi = (float)rawI, xv = (float)rawV;
+  // rawI / rawV are ADC counts (may be fractional when several reads are averaged).
+  bool pushSample(float rawI, float rawV) {
+    const float xi = rawI, xv = rawV;
     if (!dcInit) { dcI = xi; dcV = xv; dcInit = true; }
     dcI += DC_ALPHA * (xi - dcI);
     dcV += DC_ALPHA * (xv - dcV);
@@ -231,9 +407,14 @@ class Monitor {
     if (warm < WARMUP_SAMPLES) { warm++; prevV = fv; return false; }
 
     for (int i = 0; i < 10; i++) gz[i].feed(ci);        // harmonics from unfiltered current
+    if (ring) {                                         // raw waveform history for FFT / waveform view
+      ring[rpos] = ci;  if (++rpos >= NFFT) rpos = 0;  if (ringFill < NFFT) ringFill++;
+      vring[vpos] = cv; if (++vpos >= WAVE_N) vpos = 0;
+    }
 
     sumI2 += fi * fi; sumV2 += fv * fv; sumVI += fv * fi;
     const float a = fabsf(fi); if (a > pkI) pkI = a;
+    if (fi > pkP) pkP = fi;  if (-fi > pkN) pkN = -fi;   // positive / negative peaks (shape)
 
     // mains frequency from rising zero crossings of the voltage channel
     if (zcArmed && fv >= 0.0f && prevV < 0.0f) {
@@ -286,6 +467,7 @@ class Monitor {
     st.t = epochN;
     st.irms = x[F_IRMS]; st.pwr = x[F_PWR]; st.pf = x[F_PF]; st.crest = x[F_CREST];
     st.thd = x[F_THD]; st.side = x[F_SIDE]; st.ripple = x[F_RIPPLE];
+    st.asym = x[F_ASYM]; st.noiseRel = x[F_NOISE]; st.spkRel = x[F_SPKR]; st.ipk = epIpk;
     st.vrms = epV; st.freq = epF;
     st.irmsCounts = epIc; st.vrmsCounts = epVc;
     st.biasI = epBiasI; st.biasV = epBiasV; st.ppI = epPpI; st.ppV = epPpV;
@@ -321,9 +503,9 @@ class Monitor {
         for (int f = 0; f < NF; f++) {
           float zz = (x[f] - pst.base.mu[f]) / pst.base.sig[f];
           if (zz > 20) zz = 20; if (zz < -20) zz = -20;
-          z[f] = zz; acc += zz * zz;
+          z[f] = zz; if (f < NF_DECIDE) acc += zz * zz;
         }
-        score = sqrtf(acc / (float)NF);
+        score = sqrtf(acc / (float)NF_DECIDE);
         const float bi = pst.base.mu[F_IRMS];
         dev = bi > 1e-3f ? 100.0f * (x[F_IRMS] - bi) / bi : 0.0f;
         const float ad = fabsf(dev);
@@ -400,22 +582,56 @@ class Monitor {
     HistRec& hr = hist[histHead];
     hr.t = epochN; for (int f = 0; f < NF; f++) hr.x[f] = x[f];
     hr.v = epV; hr.score = score; hr.st = st.state;
+    { float pm = epIpk * 1000.0f; hr.pkmA = (uint16_t)(pm < 0 ? 0 : (pm > 65535.0f ? 65535 : pm));
+      float sh = st.spkHz * 10.0f; hr.spkHz10 = (uint16_t)(sh < 0 ? 0 : (sh > 65535.0f ? 65535 : sh)); }
     histHead = (histHead + 1) % HIST_N; if (histCount < HIST_N) histCount++;
+    captureSpectrumInput();
+  }
+
+  // ---- spectrum / waveform access (call with the shared lock held) -------------
+  SpecResult spec;                          // newest FFT result (valid when spec.valid)
+  volatile bool fftPending = false;         // a new NFFT-sample snapshot is waiting
+  bool waveOk = false;                      // waveform snapshot has been captured at least once
+  // Copy the waiting snapshot out.  The FFT itself runs outside the lock and outside the sampler
+  // task (see serviceSpectrum in the sketch), so it can never cost a sample.
+  bool takeSpectrumInput(float* dst, float* iScale, float* mainsHz) {
+    if (!fftPending || !fftIn) return false;
+    memcpy(dst, fftIn, sizeof(float) * NFFT);
+    *iScale = pst.cal.iScale; *mainsHz = st.freq;
+    fftPending = false;
+    return true;
+  }
+  void putSpectrum(const SpecResult& r) {
+    spec = r;
+    specNoise = r.valid ? r.noiseRel : 0.0f;
+    specSpkr  = r.valid ? r.spkRel   : 0.0f;
+    st.spkHz  = r.valid ? r.spkHz    : 0.0f;
+    st.specOk = r.valid;
+  }
+  void copyWave(float* iA, float* vV) const {         // WAVE_N samples, oldest first
+    for (int i = 0; i < WAVE_N; i++) {
+      iA[i] = (waveOk && waveI) ? waveI[i] * pst.cal.iScale : 0.0f;
+      vV[i] = (waveOk && waveV) ? waveV[i] * pst.cal.vScale : 0.0f;
+    }
   }
 
  private:
   // filters & accumulators
   Biquad lpI, lpV; Goertzel gz[10];
   float dcI = 0, dcV = 0; bool dcInit = false; int warm = 0;
-  float sumI2 = 0, sumV2 = 0, sumVI = 0, pkI = 0, prevV = 0;
+  float sumI2 = 0, sumV2 = 0, sumVI = 0, pkI = 0, pkP = 0, pkN = 0, prevV = 0;
   bool zcArmed = false; float zcFirst = 0, zcLast = 0; int zcCount = 0;
   int nWin = 0, wCount = 0;
   // raw diagnostics (per epoch)
-  uint16_t rminI = 4095, rmaxI = 0, rminV = 4095, rmaxV = 0; float sumRawI = 0, sumRawV = 0; int nRaw = 0;
+  float rminI = 4095, rmaxI = 0, rminV = 4095, rmaxV = 0; float sumRawI = 0, sumRawV = 0; int nRaw = 0;
   // epoch accumulators
-  float eSum[NF]; float wIrms[WIN_PER_EPOCH]; float eV = 0, eF = 0, eIc = 0, eVc = 0; int eFn = 0;
+  float eSum[NF]; float wIrms[WIN_PER_EPOCH]; float eV = 0, eF = 0, eIc = 0, eVc = 0, eIpk = 0; int eFn = 0;
   // epoch result
-  float epX[NF]; float epV = 0, epF = 0, epIc = 0, epVc = 0, epBiasI = 0, epBiasV = 0;
+  float epX[NF]; float epV = 0, epF = 0, epIc = 0, epVc = 0, epBiasI = 0, epBiasV = 0, epIpk = 0;
+  // raw waveform history (heap) for the FFT and the waveform view
+  float *mem = nullptr, *ring = nullptr, *fftIn = nullptr, *vring = nullptr, *waveI = nullptr, *waveV = nullptr;
+  int rpos = 0, vpos = 0, ringFill = 0;
+  float specNoise = 0, specSpkr = 0;               // newest FFT features, used from the next epoch
   int32_t epPpI = 0, epPpV = 0; uint8_t epClipI = 0, epClipV = 0;
   // state machine
   uint32_t epochN = 0; int idleCnt = 0, startGuard = 0, c1 = 0, c2 = 0, cOk = 0, warnAge = 0;
@@ -424,12 +640,12 @@ class Monitor {
   int recN = 0; float recAcc[NF];
 
   void resetWindow() {
-    sumI2 = sumV2 = sumVI = pkI = 0; nWin = 0; zcCount = 0; zcArmed = false;
+    sumI2 = sumV2 = sumVI = pkI = pkP = pkN = 0; nWin = 0; zcCount = 0; zcArmed = false;
     for (int i = 0; i < 10; i++) gz[i].reset();
   }
   void resetEpoch() {
     for (int f = 0; f < NF; f++) eSum[f] = 0;
-    eV = eF = eIc = eVc = 0; eFn = 0; wCount = 0;
+    eV = eF = eIc = eVc = eIpk = 0; eFn = 0; wCount = 0;
     rminI = rminV = 4095; rmaxI = rmaxV = 0; sumRawI = sumRawV = 0; nRaw = 0;
   }
 
@@ -450,6 +666,9 @@ class Monitor {
     if (zcCount >= 5 && zcLast > zcFirst) { eF += (float)(zcCount - 1) * FS / (zcLast - zcFirst); eFn++; }
     eSum[F_IRMS] += iA; eSum[F_PWR] += P; eSum[F_PF] += pf; eSum[F_CREST] += crest;
     eSum[F_THD] += thd; eSum[F_SIDE] += side;
+    const float pkDen = pkP + pkN;                          // waveform symmetry: 0 for a symmetric wave
+    eSum[F_ASYM] += pkDen > 1e-3f ? (pkP - pkN) / pkDen : 0.0f;
+    if (pkI * iS > eIpk) eIpk = pkI * iS;
     wIrms[wCount] = iA; eV += vV; eIc += ic; eVc += vc;
     resetWindow();
   }
@@ -460,10 +679,13 @@ class Monitor {
     float m = epX[F_IRMS], var = 0;
     for (int i = 0; i < WIN_PER_EPOCH; i++) { float d = wIrms[i] - m; var += d * d; }
     epX[F_RIPPLE] = m > 1e-3f ? sqrtf(var / n) / m : 0.0f;
+    epX[F_ASYM] = eSum[F_ASYM] / n;
+    epX[F_NOISE] = specNoise; epX[F_SPKR] = specSpkr;       // from the FFT of the previous second
+    epIpk = eIpk;
     epV = eV / n; epIc = eIc / n; epVc = eVc / n;
     epF = eFn > 0 ? eF / (float)eFn : 0.0f;
     epBiasI = nRaw ? sumRawI / nRaw : 0; epBiasV = nRaw ? sumRawV / nRaw : 0;
-    epPpI = (int32_t)rmaxI - (int32_t)rminI; epPpV = (int32_t)rmaxV - (int32_t)rminV;
+    epPpI = (int32_t)(rmaxI - rminI + 0.5f); epPpV = (int32_t)(rmaxV - rminV + 0.5f);
     epClipI = (rminI <= 5 || rmaxI >= 4090); epClipV = (rminV <= 5 || rmaxV >= 4090);
     resetEpoch();
   }
@@ -516,7 +738,7 @@ class Monitor {
     for (int c = 0; c < NCLASS; c++) {
       if (!pst.cls[c].valid) continue;
       float d2 = 0, n2 = 0;
-      for (int f = 0; f < NF; f++) {
+      for (int f = 0; f < NF_DECIDE; f++) {
         float zc = (pst.cls[c].c[f] - pst.base.mu[f]) / pst.base.sig[f];
         if (zc > 20) zc = 20; if (zc < -20) zc = -20;
         const float d = z[f] - zc; d2 += d * d; n2 += zc * zc;
@@ -535,7 +757,7 @@ class Monitor {
       snprintf(tmp, sizeof(tmp), "Matches learned pattern: %s (current %+.0f%%)", CLASS_NAME[label], dev);
     } else {
       int bi = 0; float bz = 0;
-      for (int f = 0; f < NF; f++) if (fabsf(z[f]) > bz) { bz = fabsf(z[f]); bi = f; }
+      for (int f = 0; f < NF_DECIDE; f++) if (fabsf(z[f]) > bz) { bz = fabsf(z[f]); bi = f; }
       if (fabsf(dev) >= WARN_PCT)
         snprintf(tmp, sizeof(tmp), "Current %s %.0f%% vs baseline", dev > 0 ? "high" : "low", fabsf(dev));
       else
@@ -543,6 +765,18 @@ class Monitor {
     }
     if (st.supply) { size_t l = strlen(tmp); snprintf(tmp + l, sizeof(tmp) - l, " [supply voltage off]"); }
     snprintf(st.msg, sizeof(st.msg), "%s", tmp);
+  }
+
+  // Snapshot the last NFFT current samples (and WAVE_N voltage samples) once per epoch.
+  void captureSpectrumInput() {
+    if (!ring || ringFill < NFFT) return;
+    for (int i = 0; i < NFFT; i++) fftIn[i] = ring[(rpos + i) % NFFT];                   // oldest first
+    for (int i = 0; i < WAVE_N; i++) {
+      waveI[i] = ring[(rpos + NFFT - WAVE_N + i) % NFFT];
+      waveV[i] = vring[(vpos + i) % WAVE_N];
+    }
+    waveOk = true;
+    fftPending = true;
   }
 
   void pushEvt(uint8_t from, uint8_t to, const char* m) {
@@ -614,8 +848,8 @@ color:var(--sc);background:color-mix(in srgb,var(--sc) 14%,transparent);border:1
 .tile .s{font-size:11.5px;color:var(--mu);margin-top:3px;min-height:15px}
 .tile .s.w{color:var(--warn)}.tile .s.b{color:var(--bad)}
 .tabs{display:flex;gap:6px;margin-bottom:10px}
-.tab{flex:1;padding:8px 0;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--mu);font:600 13px inherit;font-family:inherit}
-.tab.on{background:color-mix(in srgb,var(--info) 16%,transparent);color:var(--tx);border-color:color-mix(in srgb,var(--info) 55%,transparent)}
+.tab,.tb2{flex:1;padding:8px 0;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--mu);font:600 13px inherit;font-family:inherit}
+.tab.on,.tb2.on{background:color-mix(in srgb,var(--info) 16%,transparent);color:var(--tx);border-color:color-mix(in srgb,var(--info) 55%,transparent)}
 canvas{width:100%;height:210px;display:block;touch-action:pan-y}
 .legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--mu);margin-top:8px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
@@ -676,6 +910,21 @@ a.dl{color:var(--info);text-decoration:none;font-size:13px;font-weight:600}
   <div class="tile"><div class="l">POWER FACTOR</div><div class="v"><span id="t_pf">--</span></div><div class="s" id="s_pf"></div></div>
   <div class="tile"><div class="l">LINE FREQUENCY</div><div class="v"><span id="t_f">--</span><u>Hz</u></div><div class="s" id="s_f"></div></div>
   <div class="tile"><div class="l">ANOMALY SCORE</div><div class="v"><span id="t_sc">--</span></div><div class="s">warn 3 &middot; fault 6</div></div>
+  <div class="tile"><div class="l">PEAK CURRENT</div><div class="v"><span id="t_pk">--</span><u>A</u></div><div class="s" id="s_pk"></div></div>
+  <div class="tile"><div class="l">HARMONICS (THD)</div><div class="v"><span id="t_thd">--</span><u>%</u></div><div class="s" id="s_thd"></div></div>
+  <div class="tile"><div class="l">SPECTRAL PEAK</div><div class="v"><span id="t_sf">--</span><u>Hz</u></div><div class="s" id="s_sf"></div></div>
+  <div class="tile"><div class="l">SPECTRAL NOISE FLOOR</div><div class="v"><span id="t_nz">--</span><u>dB</u></div><div class="s" id="s_nz"></div></div>
+</section>
+
+<section class="card">
+  <h2>PC link &middot; random forest</h2>
+  <div class="row"><div class="n"><b id="pc_t">PC link off</b><div id="pc_s">Turn on to log data to a PC or show the PC model&rsquo;s prediction</div></div>
+  <button class="btn" id="b_pc">Turn on</button></div>
+  <div class="row" id="pc_pr" style="display:none"><div class="n">
+    <div style="font-size:11.5px;color:var(--mu);letter-spacing:.04em">PC MODEL SAYS</div>
+    <b id="pc_l" style="font-size:22px;display:block;margin-top:3px">--</b>
+    <div id="pc_c"></div><div class="bar"><i id="pc_bar"></i></div></div></div>
+  <p class="note">The PC joins this WiFi network and runs <i>MotorLogger.py</i> (records labeled data) or <i>LivePredict.py</i> (sends the trained random forest&rsquo;s answer back here). The PC prediction is shown for comparison only; Warning / Fault above still come from the monitor&rsquo;s own baseline.</p>
 </section>
 
 <section class="card">
@@ -683,6 +932,14 @@ a.dl{color:var(--info);text-decoration:none;font-size:13px;font-weight:600}
   <div class="tabs"><button class="tab on" data-k="i">Current</button><button class="tab" data-k="p">Power</button><button class="tab" data-k="s">Anomaly score</button></div>
   <canvas id="cv"></canvas>
   <div class="legend"><span><i style="background:#2ecc71"></i>Normal</span><span><i style="background:#f5b301"></i>Warning</span><span><i style="background:#ff5a5f"></i>Fault</span><span><i style="background:#4cc3ff"></i>Learning / start</span><span id="lg_b"></span></div>
+</section>
+
+<section class="card">
+  <h2>Current waveform &amp; spectrum &middot; FFT</h2>
+  <div class="tabs"><button class="tb2 on" data-w="w">Waveform</button><button class="tb2" data-w="s">Spectrum</button></div>
+  <canvas id="cw"></canvas>
+  <div class="legend" id="lg_w"></div>
+  <p class="note">Waveform: about 3 mains cycles, refreshed every second. Spectrum: 1024-point FFT (1.95 Hz resolution) in dB relative to the 60 Hz line; dashed lines mark the mains harmonics, and the ring marks the strongest peak that is <i>not</i> a mains harmonic (mechanical sidebands, bearing or rotor effects).</p>
 </section>
 
 <section class="card">
@@ -709,7 +966,7 @@ a.dl{color:var(--info);text-decoration:none;font-size:13px;font-weight:600}
       <tr><td>Sample rate</td><td class="r" colspan="2" id="r_fs">--</td></tr>
       <tr><td>Missed samples</td><td class="r" colspan="2" id="r_ov">--</td></tr>
     </table>
-    <p class="note">Good signals: mean near 2048, peak-to-peak of at least a few hundred counts while running (voltage: roughly 1000&ndash;3000), and no clipping. If voltage clips, turn the ZMPT101B trimmer down.</p>
+    <p class="note">Good signals: mean near 2048, voltage peak-to-peak roughly 1000&ndash;3000 counts, current peak-to-peak at least about 100 counts while running, and no clipping. A weak current signal is noisy and hides small spectral peaks: pass the wire through the current sensor more times (and set CT_TURNS in the code). If voltage clips, turn the ZMPT101B trimmer down.</p>
     <div class="f">
       <div><label>Meter current (A)</label><input id="c_a" type="number" step="0.01" inputmode="decimal" placeholder="e.g. 1.05"></div>
       <div><label>Meter voltage (V)</label><input id="c_v" type="number" step="0.1" inputmode="decimal" placeholder="e.g. 119.8"></div>
@@ -761,6 +1018,11 @@ function render(d){
   var sv=$("#s_v"); if(d.bv){sv.textContent=d.sup?"supply off baseline ("+fmt(d.bvv,1)+" V)":"baseline "+fmt(d.bvv,1)+" V";sv.className="s"+(d.sup?" w":"")}else sv.textContent="";
   $("#s_p").textContent=d.bv?"baseline "+fmt(d.bp,1)+" W":""; $("#s_pf").textContent=d.bv?"baseline "+fmt(d.bpf,2):"";
   $("#s_f").textContent=d.f>0?"mains":"no voltage signal";
+  $("#t_pk").textContent=fmt(d.pk,2); $("#s_pk").textContent="crest factor "+fmt(d.cr,2);
+  $("#t_thd").textContent=fmt(d.thd*100,1); $("#s_thd").textContent="120/180/300 Hz vs line";
+  var db=function(r){return 20*Math.log10(Math.max(r,1e-6))};
+  $("#t_sf").textContent=d.sv?fmt(d.sf,0):"--"; $("#s_sf").textContent=d.sv?("non-harmonic, "+fmt(db(d.sr),0)+" dB"):"needs motor running";
+  $("#t_nz").textContent=d.sv?fmt(db(d.nz),0):"--"; $("#s_nz").textContent=d.sv?"non-harmonic, vs line":"needs motor running";
   $("#calBanner").style.display=d.cal?"none":"block";
   // learning
   var bt=$("#bl_t"),bs=$("#bl_s"),bar=$("#bl_bar");
@@ -775,13 +1037,28 @@ function render(d){
         (on?'<button class="btn dng" data-a="clr" data-s="'+c+'">Clear</button>':''))+'</div>';
   }
   var ce=$("#cls"); if(ce.getAttribute("data-h")!==html){ce.innerHTML=html;ce.setAttribute("data-h",html)}
+  // PC link
+  var pc=d.pc||{on:0};
+  $("#b_pc").textContent=pc.on?"Turn off":"Turn on"; $("#b_pc").className="btn"+(pc.on?"":" pri");
+  $("#pc_t").textContent=!pc.on?"PC link off":(pc.cl?"PC connected":"PC link on — waiting for PC");
+  $("#pc_s").textContent=!pc.on?"Turn on to log data to a PC or show the PC model’s prediction":
+    (pc.cl?"PC is reading data"+(pc.n?" · "+pc.n+" predictions received":""):"Start MotorLogger.py or LivePredict.py on the PC");
+  var pr=$("#pc_pr");
+  if(pc.on&&pc.lab){
+    pr.style.display="";
+    var nm=String(pc.lab).replace(/_/g," "); nm=nm.charAt(0).toUpperCase()+nm.slice(1);
+    var ok=/^(stable|normal|healthy)$/i.test(pc.lab), col=!pc.fr?"var(--mu)":ok?"var(--ok)":"var(--warn)";
+    var pl=$("#pc_l"); pl.textContent=nm; pl.style.color=col;
+    $("#pc_c").textContent=(pc.fr?"":"stale · ")+"confidence "+Math.round(100*pc.cf)+"% · "+fmt(pc.age,0)+" s ago";
+    var pb=$("#pc_bar"); pb.style.width=Math.round(100*Math.max(0,Math.min(1,pc.cf)))+"%"; pb.style.background=col;
+  } else pr.style.display="none";
   // signal check
   $("#r_bi").textContent=fmt(d.raw.bi,0);$("#r_bv").textContent=fmt(d.raw.bv,0);
   $("#r_pi").textContent=d.raw.pi;$("#r_pv").textContent=d.raw.pv;
   $("#r_ci").innerHTML=d.raw.ci?'<span class="bad">CLIPPING</span>':'<span class="good">ok</span>';
   $("#r_cv").innerHTML=d.raw.cv?'<span class="bad">CLIPPING</span>':'<span class="good">ok</span>';
   $("#r_fs").textContent=fmt(d.fs,1)+" samples/s per channel"; $("#r_ov").textContent=d.ov;
-  if(d.ep!==lastEp){lastEp=d.ep;push(d)}
+  if(d.ep!==lastEp){lastEp=d.ep;push(d);loadW()}
   if(d.st!==lastSt||Date.now()-evT>8000){lastSt=d.st;loadEvents()}
   draw();
 }
@@ -855,11 +1132,75 @@ function draw(){
 document.querySelectorAll(".tab").forEach(function(b){b.addEventListener("click",function(){
   document.querySelectorAll(".tab").forEach(function(x){x.classList.remove("on")});b.classList.add("on");tab=b.getAttribute("data-k");draw()})});
 
+/* ---------- waveform & spectrum ---------- */
+var W={ok:0,i:[],v:[]}, S={ok:0,a:[]}, wtab="w", wbusy=false;
+function loadW(){
+  if(wbusy)return; wbusy=true;
+  jget(wtab==="w"?"/api/wave":"/api/spec").then(function(r){if(wtab==="w")W=r;else S=r;drawW()}).catch(function(){}).then(function(){wbusy=false});
+}
+function cvSetup(id){
+  var cv=$(id),dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight; if(!w)return null;
+  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+  var c=cv.getContext("2d");c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
+  c.font="11px -apple-system,Segoe UI,Roboto,sans-serif";
+  return {c:c,W:w,H:h};
+}
+function note(g,t){g.c.fillStyle="#8a9bb8";g.c.font="13px -apple-system,Segoe UI,Roboto,sans-serif";g.c.textAlign="center";g.c.fillText(t,g.W/2,g.H/2);g.c.textAlign="left"}
+function drawW(){ if(wtab==="w")drawWave(); else drawSpec() }
+function drawWave(){
+  var g=cvSetup("#cw"); if(!g)return;
+  var c=g.c,w=g.W,h=g.H,L=44,R=8,T=8,B=24,pw=w-L-R,ph=h-T-B,n=W.i?W.i.length:0;
+  if(!W.ok||n<20){note(g,"Waiting for the motor to run\u2026");$("#lg_w").textContent="";return}
+  var t0=0; for(var a0=1;a0<n-100;a0++){ if(W.v[a0-1]<=0&&W.v[a0]>0){t0=a0;break} }   // trigger: rising zero of voltage
+  var N=Math.min(100,n-t0), I=W.i.slice(t0,t0+N), V=W.v.slice(t0,t0+N), mi=0, mv=0, mx=-1e9, mn=1e9;
+  for(var a=0;a<N;a++){ mi=Math.max(mi,Math.abs(I[a])); mv=Math.max(mv,Math.abs(V[a])); mx=Math.max(mx,I[a]); mn=Math.min(mn,I[a]) }
+  var yr=Math.max(mi*1.2,0.1), vs=mv>0?yr*0.9/mv:0, ms=1000/(W.fs||2000);
+  var X=function(k){return L+pw*k/(N-1)}, Y=function(v){return T+ph*(1-(v+yr)/(2*yr))};
+  c.lineWidth=1; c.textBaseline="middle"; c.textAlign="right";
+  for(var q=-2;q<=2;q++){ var yy=Y(q*yr/2); c.strokeStyle=q===0?"#3a4c70":"#24324f"; c.beginPath(); c.moveTo(L,yy); c.lineTo(w-R,yy); c.stroke(); c.fillStyle="#8a9bb8"; c.fillText((q*yr/2).toFixed(2),L-6,yy) }
+  c.textBaseline="alphabetic"; c.textAlign="center";
+  for(var t=0;t*10/ms<N;t++){ var xx=X(t*10/ms); c.strokeStyle="#24324f"; c.beginPath(); c.moveTo(xx,T); c.lineTo(xx,T+ph); c.stroke(); c.fillStyle="#8a9bb8"; c.fillText(t*10+" ms",xx,h-8) }
+  c.textAlign="left";
+  c.lineJoin="round"; c.lineCap="round";
+  c.strokeStyle="#8a9bb8"; c.lineWidth=1.5; c.beginPath(); for(var k=0;k<N;k++){ var yv=Y(V[k]*vs); if(k)c.lineTo(X(k),yv); else c.moveTo(X(k),yv) } c.stroke();
+  c.strokeStyle="#4cc3ff"; c.lineWidth=2.5; c.beginPath(); for(var m=0;m<N;m++){ var yi=Y(I[m]); if(m)c.lineTo(X(m),yi); else c.moveTo(X(m),yi) } c.stroke();
+  $("#lg_w").innerHTML='<span><i style="background:#4cc3ff"></i>Current (A)</span><span><i style="background:#8a9bb8"></i>Voltage (shape only)</span><span>peaks +'+mx.toFixed(2)+' / '+mn.toFixed(2)+' A</span>';
+}
+function drawSpec(){
+  var g=cvSetup("#cw"); if(!g)return;
+  var c=g.c,w=g.W,h=g.H,L=44,R=8,T=8,B=24,pw=w-L-R,ph=h-T-B,n=S.a?S.a.length:0;
+  if(!S.ok||n<8||!(S.fund>0)){note(g,"Needs the motor running");$("#lg_w").textContent="";return}
+  var fmax=(n-1)*S.df, lo=-80, f1=S.fhz>0?S.fhz:60;
+  var X=function(f){return L+pw*f/fmax}, Yd=function(d){return T+ph*(1-(Math.max(d,lo)-lo)/(0-lo))};
+  var dbv=function(a){return 20*Math.log10(Math.max(a,1e-7)/S.fund)};
+  c.lineWidth=1; c.textBaseline="middle"; c.textAlign="right";
+  for(var d=0;d>=lo;d-=20){ var yy=Yd(d); c.strokeStyle="#24324f"; c.beginPath(); c.moveTo(L,yy); c.lineTo(w-R,yy); c.stroke(); c.fillStyle="#8a9bb8"; c.fillText(d+" dB",L-6,yy) }
+  c.textBaseline="alphabetic"; c.textAlign="center";
+  for(var f=0;f<=fmax+0.1;f+=100){ var xx=X(f), last=f>=fmax-1; c.textAlign=last?"right":"center"; c.fillStyle="#8a9bb8"; c.fillText(f+(last?" Hz":""),xx,h-8) }
+  c.setLineDash([4,4]); c.strokeStyle="rgba(245,179,1,.55)";
+  for(var hh=1;hh*f1<=fmax;hh++){ var xh=X(hh*f1); c.beginPath(); c.moveTo(xh,T); c.lineTo(xh,T+ph); c.stroke() }
+  c.setLineDash([]);
+  c.textAlign="left";
+  c.beginPath(); c.moveTo(X(0),Yd(lo));
+  for(var k=1;k<n;k++){ c.lineTo(X(k*S.df),Yd(dbv(S.a[k]))) }
+  c.lineTo(X((n-1)*S.df),Yd(lo)); c.closePath();
+  var gr=c.createLinearGradient(0,T,0,T+ph); gr.addColorStop(0,"rgba(76,195,255,.35)"); gr.addColorStop(1,"rgba(76,195,255,.04)"); c.fillStyle=gr; c.fill();
+  c.strokeStyle="#4cc3ff"; c.lineWidth=1.5; c.lineJoin="round"; c.beginPath();
+  for(var k2=1;k2<n;k2++){ var px=X(k2*S.df), py=Yd(dbv(S.a[k2])); if(k2===1)c.moveTo(px,py); else c.lineTo(px,py) }
+  c.stroke();
+  if(S.sf>0&&S.sr>0){ c.strokeStyle="#ff5a5f"; c.lineWidth=2; c.beginPath(); c.arc(X(S.sf),Yd(dbv(S.sr*S.fund)),5,0,7); c.stroke() }
+  $("#lg_w").innerHTML='<span><i style="background:#4cc3ff"></i>Current spectrum</span><span><i style="background:#f5b301"></i>mains harmonics</span><span><i style="background:#ff5a5f"></i>strongest other peak: '+(S.sf||0).toFixed(0)+' Hz, '+dbv(S.sr*S.fund).toFixed(0)+' dB</span>';
+}
+document.querySelectorAll(".tb2").forEach(function(b){b.addEventListener("click",function(){
+  document.querySelectorAll(".tb2").forEach(function(x){x.classList.remove("on")});b.classList.add("on");wtab=b.getAttribute("data-w");drawW();loadW()})});
+window.addEventListener("resize",drawW);
+
 /* ---------- actions ---------- */
 $("#b_relearn").addEventListener("click",function(){if(confirm("Relearn the baseline?\nRun the motor at its normal load for the next 2 minutes."))cmd("c=relearn")});
 $("#cls").addEventListener("click",function(e){var t=e.target.closest("button");if(!t)return;var a=t.getAttribute("data-a"),s=t.getAttribute("data-s");
   if(a==="rec"){if(confirm("Record “"+CLS[s]+"” for 30 s?\nCreate that condition now and hold it steady."))cmd("c=rec&s="+s)}
   else if(a==="stop")cmd("c=stop");else if(a==="clr"){if(confirm("Clear the learned “"+CLS[s]+"” pattern?"))cmd("c=clr&s="+s)}});
+$("#b_pc").addEventListener("click",function(){cmd("c=pclink&on="+(D&&D.pc&&D.pc.on?0:1))});
 $("#b_cal").addEventListener("click",function(){var a=$("#c_a").value,v=$("#c_v").value;if(!a&&!v){alert("Enter the meter current and/or voltage.");return}
   if(confirm("Apply calibration?\nThis restarts baseline learning."))cmd("c=cal&a="+(a||0)+"&v="+(v||0))});
 
@@ -876,8 +1217,22 @@ static Preferences        prefs;
 static SemaphoreHandle_t  mtx;
 static TaskHandle_t       samplerHandle = nullptr;
 static volatile uint32_t  overruns = 0;
-static mm::HistRec        snap[mm::HIST_N];      // snapshot buffer for history / CSV
+static mm::HistRec*       snap = nullptr;        // heap snapshot buffer for history / CSV
+static mm::SpecWork*      specWork = nullptr;    // heap scratch for the FFT
+static float*             specIn = nullptr;      // heap copy of the samples being transformed
 static mm::Evt            esnap[mm::EVT_N];
+static volatile uint32_t  specEpoch = 0;         // epoch whose samples the newest FFT was computed from
+
+// PC link state. Only touched from the loop task (web handlers + loop), so no lock is needed.
+struct PcLink {
+  bool     on = false;
+  uint32_t lastFeedMs = 0;                        // last time the PC read /api/pcfeed
+  char     lab[24] = "";                          // newest prediction from the PC ("" = none)
+  float    conf = 0;
+  uint32_t predMs = 0, predCount = 0;
+};
+static PcLink pcl;
+static const uint32_t PC_SEEN_MS = 4000;          // PC counts as connected if it polled this recently
 
 static inline float fin(float v) { return (v != v || v > 3.0e38f || v < -3.0e38f) ? 0.0f : v; }
 static inline void lock()   { xSemaphoreTake(mtx, portMAX_DELAY); }
@@ -894,8 +1249,11 @@ static void samplerTask(void*) {
   for (;;) {
     const uint32_t n = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     if (n > 1) overruns += (n - 1);
-    const uint16_t ri = analogRead(PIN_I);
-    const uint16_t rv = analogRead(PIN_V);
+    // Interleaved reads keep the two channels close in time (phase error matters for power factor).
+    uint32_t sumI = 0, sumV = 0;
+    for (int k = 0; k < mm::ADC_OS; k++) { sumI += analogRead(PIN_I); sumV += analogRead(PIN_V); }
+    const float ri = (float)sumI / (float)mm::ADC_OS;
+    const float rv = (float)sumV / (float)mm::ADC_OS;
     if (mon.pushSample(ri, rv)) {
       const uint32_t now = micros();
       const float dt = (float)(now - lastUs) * 1e-6f;
@@ -933,6 +1291,7 @@ static void beginChunked(const char* type) {
 static void endChunked() { server.sendContent(""); }
 
 static int snapshotHistory(int want) {            // copy newest `want` records
+  if (!snap) return 0;
   lock();
   int n = mon.histCount; if (want < n) n = want;
   const int skip = mon.histCount - n;
@@ -947,30 +1306,99 @@ static void handleRoot() {
   server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
 }
 
-static void handleStatus() {
+// Status JSON (shared by /api/status for the dashboard and /api/pcfeed for the PC).
+static const char* buildStatusJson() {
+  static char buf[1536];                          // static: handlers all run in the loop task
   mm::Status s; mm::Baseline b; uint8_t cv[mm::NCLASS];
   lock();
   s = mon.st; b = mon.pst.base;
   for (int c = 0; c < mm::NCLASS; c++) cv[c] = mon.pst.cls[c].valid;
   unlock();
-  char buf[960];
-  snprintf(buf, sizeof(buf),
+  int n = snprintf(buf, sizeof(buf),
     "{\"up\":%lu,\"ep\":%lu,\"st\":%u,\"i\":%.3f,\"v\":%.1f,\"p\":%.1f,\"pf\":%.3f,\"cr\":%.2f,\"f\":%.2f,"
     "\"thd\":%.4f,\"sb\":%.4f,\"rp\":%.4f,\"dev\":%.1f,\"sc\":%.2f,\"h\":%.0f,"
+    "\"pk\":%.3f,\"as\":%.3f,\"nz\":%.4f,\"sr\":%.4f,\"sf\":%.1f,\"sv\":%u,"
     "\"bv\":%u,\"bi\":%.3f,\"bp\":%.1f,\"bpf\":%.3f,\"bvv\":%.1f,\"cal\":%u,\"sup\":%u,\"lab\":%d,"
     "\"ld\":%u,\"lt\":%d,\"rs\":%d,\"rd\":%u,\"rt\":%d,\"cf\":%u,\"cls\":[%u,%u,%u,%u],"
-    "\"raw\":{\"bi\":%.0f,\"bv\":%.0f,\"pi\":%ld,\"pv\":%ld,\"ci\":%u,\"cv\":%u},\"fs\":%.1f,\"ov\":%lu,\"msg\":\"%s\"}",
+    "\"raw\":{\"bi\":%.0f,\"bv\":%.0f,\"pi\":%ld,\"pv\":%ld,\"ci\":%u,\"cv\":%u},\"fs\":%.1f,\"ov\":%lu,\"msg\":\"%s\"",
     (unsigned long)(millis() / 1000), (unsigned long)s.t, (unsigned)s.state,
     fin(s.irms), fin(s.vrms), fin(s.pwr), fin(s.pf), fin(s.crest), fin(s.freq),
     fin(s.thd), fin(s.side), fin(s.ripple), fin(s.devPct), fin(s.score), fin(s.health),
+    fin(s.ipk), fin(s.asym), fin(s.noiseRel), fin(s.spkRel), fin(s.spkHz), (unsigned)s.specOk,
     (unsigned)s.baseValid, fin(b.mu[mm::F_IRMS]), fin(b.mu[mm::F_PWR]), fin(b.mu[mm::F_PF]), fin(b.vMean),
     (unsigned)s.calibrated, (unsigned)s.supply, (int)s.label,
     (unsigned)s.learnDone, mm::LEARN_EPOCHS, (int)s.recSlot, (unsigned)s.recDone, mm::RECORD_EPOCHS, (unsigned)s.confirm,
     (unsigned)cv[0], (unsigned)cv[1], (unsigned)cv[2], (unsigned)cv[3],
     fin(s.biasI), fin(s.biasV), (long)s.ppI, (long)s.ppV, (unsigned)s.clipI, (unsigned)s.clipV,
     fin(s.fsMeasured), (unsigned long)s.overruns, s.msg);
+  if (n < 0 || n >= (int)sizeof(buf) - 160) n = (int)sizeof(buf) - 160;   // leave room for the PC block
+  const uint32_t now = millis();
+  const uint32_t age = pcl.predMs ? now - pcl.predMs : 0;
+  snprintf(buf + n, sizeof(buf) - n,
+    ",\"pc\":{\"on\":%u,\"cl\":%u,\"lab\":\"%s\",\"cf\":%.3f,\"age\":%.1f,\"fr\":%u,\"n\":%lu}}",
+    (unsigned)pcl.on, (unsigned)(pcl.on && pcl.lastFeedMs && now - pcl.lastFeedMs < PC_SEEN_MS),
+    pcl.lab, fin(pcl.conf), age / 1000.0f, (unsigned)(pcl.predMs && age < PC_PRED_STALE_MS),
+    (unsigned long)pcl.predCount);
+  return buf;
+}
+
+static void handleStatus() {
+  const char* j = buildStatusJson();
   server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", buf);
+  server.send(200, "application/json", j);
+}
+
+// ---- PC link: ESP32 -> PC ---------------------------------------------------------------------
+// One request per second from the PC: the full status plus the newest FFT spectrum, so the logger
+// gets the scalar features and the spectrum for the same moment. Refused while the link is off.
+static void handlePcFeed() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (!pcl.on) { server.send(200, "application/json", "{\"link\":0}"); return; }
+  pcl.lastFeedMs = millis();
+  static mm::SpecResult sr;
+  uint32_t sep;
+  lock(); sr = mon.spec; sep = specEpoch; unlock();
+  const char* j = buildStatusJson();
+  beginChunked("application/json");
+  Out o;
+  o.put("{\"link\":1,\"status\":"); o.flush(); server.sendContent(j);
+  o.put(",\"spec\":{\"ok\":"); o.u(sr.valid ? 1 : 0);
+  o.put(",\"ep\":");   o.u(sep);
+  o.put(",\"df\":");   o.f(sr.df, 4);
+  o.put(",\"fund\":"); o.f(sr.fund, 5);
+  o.put(",\"fhz\":");  o.f(sr.fundHz, 2);
+  o.put(",\"a\":[");
+  if (sr.valid) for (int k = 0; k < mm::NSPEC; k++) { o.f(sr.amp[k], 5); if (k < mm::NSPEC - 1) o.put(","); }
+  o.put("]}}");
+  o.flush(); endChunked();
+}
+
+// ---- PC link: PC -> ESP32 ---------------------------------------------------------------------
+// /api/pred?lab=overload&conf=0.87   (lab="" clears).  Display only: never feeds the detector.
+static void handlePred() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (!pcl.on) { server.send(200, "application/json", "{\"ok\":0,\"link\":0}"); return; }
+  const String l = server.arg("lab");
+  size_t j = 0;
+  for (size_t k = 0; k < l.length() && j < sizeof(pcl.lab) - 1; k++) {      // keep it JSON-safe
+    const char ch = l[k];
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+        ch == '_' || ch == '-' || ch == ' ') pcl.lab[j++] = ch;
+  }
+  pcl.lab[j] = 0;
+  float c = server.arg("conf").toFloat();
+  pcl.conf = c < 0 ? 0 : (c > 1 ? 1 : c);
+  pcl.predMs = j ? millis() : 0;
+  if (j) pcl.predCount++;
+  pcl.lastFeedMs = millis();
+  server.send(200, "application/json", "{\"ok\":1,\"link\":1}");
+}
+
+static void setPcLink(bool on) {
+  if (pcl.on == on) return;
+  pcl.on = on; pcl.lab[0] = 0; pcl.predMs = 0; pcl.lastFeedMs = 0; pcl.conf = 0;
+  prefs.putUChar("pcl", on ? 1 : 0);
+  Serial.println(on ? "PC link ON" : "PC link OFF");
 }
 
 static void handleHist() {
@@ -1015,7 +1443,7 @@ static void handleCsv() {
   server.sendHeader("Content-Disposition", "attachment; filename=motor_log.csv");
   beginChunked("text/csv");
   Out o;
-  o.put("t_s,state,irms_A,vrms_V,power_W,pf,crest,thd,sideband,ripple,score\n");
+  o.put("t_s,state,irms_A,vrms_V,power_W,pf,crest,thd,sideband,ripple,score,ipk_A,asym,noise_rel,spk_rel,spk_Hz\n");
   for (int k = 0; k < n; k++) {
     const mm::HistRec& r = snap[k];
     o.u(r.t); o.put(","); o.put(mm::STATE_NAME[r.st < 6 ? r.st : 0]); o.put(",");
@@ -1023,9 +1451,56 @@ static void handleCsv() {
     o.f(r.x[mm::F_PWR], 1); o.put(",");  o.f(r.x[mm::F_PF], 3); o.put(",");
     o.f(r.x[mm::F_CREST], 2); o.put(","); o.f(r.x[mm::F_THD], 4); o.put(",");
     o.f(r.x[mm::F_SIDE], 4); o.put(",");  o.f(r.x[mm::F_RIPPLE], 4); o.put(",");
-    o.f(r.score, 2); o.put("\n");
+    o.f(r.score, 2); o.put(",");
+    o.f((float)r.pkmA / 1000.0f, 3); o.put(","); o.f(r.x[mm::F_ASYM], 3); o.put(",");
+    o.f(r.x[mm::F_NOISE], 4); o.put(","); o.f(r.x[mm::F_SPKR], 4); o.put(",");
+    o.f((float)r.spkHz10 / 10.0f, 1); o.put("\n");
   }
   o.flush(); endChunked();
+}
+
+// Live current / voltage waveform snapshot (WAVE_N samples, oldest first) for the dashboard.
+static void handleWave() {
+  static float wi[mm::WAVE_N], wv[mm::WAVE_N];
+  bool ok;
+  lock(); mon.copyWave(wi, wv); ok = mon.waveOk; unlock();
+  beginChunked("application/json");
+  Out o;
+  o.put("{\"ok\":"); o.u(ok ? 1 : 0); o.put(",\"fs\":"); o.f(mm::FS, 0);
+  o.put(",\"i\":[");  for (int k = 0; k < mm::WAVE_N; k++) { o.f(wi[k], 3); if (k < mm::WAVE_N - 1) o.put(","); }
+  o.put("],\"v\":["); for (int k = 0; k < mm::WAVE_N; k++) { o.f(wv[k], 1); if (k < mm::WAVE_N - 1) o.put(","); }
+  o.put("]}");
+  o.flush(); endChunked();
+}
+
+// Newest FFT: amplitude (A rms) per bin up to 500 Hz plus the extracted peak / noise numbers.
+static void handleSpec() {
+  static mm::SpecResult sr;
+  lock(); sr = mon.spec; unlock();
+  beginChunked("application/json");
+  Out o;
+  o.put("{\"ok\":"); o.u(sr.valid ? 1 : 0);
+  o.put(",\"df\":");  o.f(sr.df, 4);
+  o.put(",\"fund\":"); o.f(sr.fund, 4);
+  o.put(",\"fhz\":");  o.f(sr.fundHz, 2);
+  o.put(",\"nz\":");   o.f(sr.noiseRel, 4);
+  o.put(",\"sr\":");   o.f(sr.spkRel, 4);
+  o.put(",\"sf\":");   o.f(sr.spkHz, 1);
+  o.put(",\"a\":[");
+  if (sr.valid) for (int k = 0; k < mm::NSPEC; k++) { o.f(sr.amp[k], 5); if (k < mm::NSPEC - 1) o.put(","); }
+  o.put("]}");
+  o.flush(); endChunked();
+}
+
+// The FFT runs here (low priority loop task), never in the sampler task, so it cannot cost a sample.
+static void serviceSpectrum() {
+  if (!mon.fftPending || !specWork || !specIn) return;
+  static mm::SpecResult res;
+  float iS = 0, hz = 60.0f;
+  lock(); const bool got = mon.takeSpectrumInput(specIn, &iS, &hz); const uint32_t ep = mon.st.t; unlock();
+  if (!got) return;
+  mm::analyzeSpectrum(specIn, iS, hz, specWork, &res);
+  lock(); mon.putSpectrum(res); specEpoch = ep; unlock();
 }
 
 static void handleCmd() {
@@ -1037,8 +1512,10 @@ static void handleCmd() {
   else if (c == "stop")    mon.cmdStopRecord();
   else if (c == "clr")     mon.cmdClearClass(server.arg("s").toInt());
   else if (c == "cal")     ok = mon.cmdCalibrate(server.arg("a").toFloat(), server.arg("v").toFloat());
+  else if (c == "pclink")  { }                     // handled below (needs no lock)
   else                     ok = false;
   unlock();
+  if (c == "pclink") setPcLink(server.arg("on").toInt() != 0);
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", ok ? "{\"ok\":1}" : "{\"ok\":0}");
 }
@@ -1057,14 +1534,27 @@ void setup() {
   analogSetAttenuation(ADC_11db);                  // ~0 - 3.1 V input range
 
   mtx = xSemaphoreCreateMutex();
+  snap     = (mm::HistRec*)calloc(mm::HIST_N, sizeof(mm::HistRec));
+  specWork = (mm::SpecWork*)calloc(1, sizeof(mm::SpecWork));
+  specIn   = (float*)calloc(mm::NFFT, sizeof(float));
   mon.begin();
+  if (!snap || !specWork || !specIn) Serial.println("WARNING: out of memory - history download / FFT disabled");
+  Serial.printf("Current sensor: %s | default scale %.5f A/count | ADC reads per sample: %d | free heap: %u bytes\n",
+                CURRENT_SENSOR == SENSOR_WCS1800 ? "WCS1800" : "SCT-013", (double)mm::DEFAULT_I_SCALE,
+                mm::ADC_OS, (unsigned)ESP.getFreeHeap());
 
   prefs.begin("mm", false);
-  if (prefs.getBytesLength("p") == sizeof(mm::Persist)) {
+  const size_t savedLen = prefs.getBytesLength("p");
+  if (savedLen == sizeof(mm::Persist)) {
     mm::Persist p;
     prefs.getBytes("p", &p, sizeof(p));
     if (mon.load(p)) Serial.println("Loaded saved calibration / baseline / fault patterns.");
+    else Serial.println("Saved settings are for a different current sensor: calibrate again and let it relearn.");
+  } else if (savedLen) {
+    Serial.println("Saved settings are from older firmware and were ignored: calibrate again and let it relearn.");
   }
+  pcl.on = prefs.getUChar("pcl", PC_LINK_DEFAULT ? 1 : 0) != 0;
+  Serial.printf("PC link: %s  (dashboard switch, or send 'p' here to toggle)\n", pcl.on ? "ON" : "OFF");
 
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
@@ -1077,7 +1567,11 @@ void setup() {
   server.on("/api/hist", handleHist);
   server.on("/api/events", handleEvents);
   server.on("/api/csv", handleCsv);
+  server.on("/api/wave", handleWave);
+  server.on("/api/spec", handleSpec);
   server.on("/api/cmd", handleCmd);
+  server.on("/api/pcfeed", handlePcFeed);
+  server.on("/api/pred", handlePred);
   server.on("/favicon.ico", handleNoContent);
   server.onNotFound(handleNotFound);
   server.begin();
@@ -1090,12 +1584,13 @@ void setup() {
   esp_timer_create(&targs, &th);
   esp_timer_start_periodic(th, 500);               // 2 kHz
 
-  Serial.println("t_s,state,irms_A,vrms_V,power_W,pf,crest,thd,sideband,ripple,freq_Hz,dev_pct,score");
+  Serial.println("t_s,state,irms_A,vrms_V,power_W,pf,crest,thd,sideband,ripple,freq_Hz,dev_pct,score,ipk_A,asym,noise_rel,spk_rel,spk_Hz");
 }
 
 // ----------------------------------- loop -----------------------------------
 void loop() {
   server.handleClient();
+  serviceSpectrum();
 
   // Serial CSV log, one line per second
   static uint32_t lastT = 0;
@@ -1103,10 +1598,11 @@ void loop() {
     mm::Status s;
     lock(); s = mon.st; unlock();
     lastT = s.t;
-    Serial.printf("%lu,%s,%.3f,%.1f,%.1f,%.3f,%.2f,%.4f,%.4f,%.4f,%.2f,%.1f,%.2f\n",
+    Serial.printf("%lu,%s,%.3f,%.1f,%.1f,%.3f,%.2f,%.4f,%.4f,%.4f,%.2f,%.1f,%.2f,%.3f,%.3f,%.4f,%.4f,%.1f\n",
                   (unsigned long)s.t, mm::STATE_NAME[s.state < 6 ? s.state : 0],
                   fin(s.irms), fin(s.vrms), fin(s.pwr), fin(s.pf), fin(s.crest), fin(s.thd),
-                  fin(s.side), fin(s.ripple), fin(s.freq), fin(s.devPct), fin(s.score));
+                  fin(s.side), fin(s.ripple), fin(s.freq), fin(s.devPct), fin(s.score),
+                  fin(s.ipk), fin(s.asym), fin(s.noiseRel), fin(s.spkRel), fin(s.spkHz));
   }
 
   // Save calibration / baseline / learned patterns when they change
@@ -1117,10 +1613,11 @@ void loop() {
     Serial.println("Saved settings to flash.");
   }
 
-  // Serial commands:  r = relearn baseline,  R = erase saved settings and reboot
+  // Serial commands:  r = relearn baseline,  p = toggle PC link,  R = erase saved settings and reboot
   while (Serial.available()) {
     const int ch = Serial.read();
     if (ch == 'r') { lock(); mon.cmdRelearn(); unlock(); Serial.println("Relearning baseline."); }
+    if (ch == 'p') setPcLink(!pcl.on);
     if (ch == 'R') { prefs.clear(); Serial.println("Settings erased - rebooting."); delay(200); ESP.restart(); }
   }
   delay(2);
