@@ -1,0 +1,12 @@
+run_id,label,start,end,rows,missed_epochs,reboots,file,notes
+stable_20261210_174816,stable,2026-12-10T17:48:16,2026-12-10T17:48:46,28,0,0,Stable/stable_20261210_174816.csv,"normal load, run 1"
+stable_20261210_175146,stable,2026-12-10T17:51:46,2026-12-10T17:54:40,152,11,0,Stable/stable_20261210_175146.csv,"normal load, run 1"
+stable_20261210_200823,stable,2026-12-10T20:08:23,2026-12-10T20:11:06,152,1,0,Stable/stable_20261210_200823.csv,"normal load, run 2"
+stable_20261210_202912,stable,2026-12-10T20:29:12,2026-12-10T20:32:12,169,0,0,Stable/stable_20261210_202912.csv,"normal load, run 3"
+overload_20261210_203325,overload,2026-12-10T20:33:25,2026-12-10T20:34:59,87,0,0,Overload/overload_20261210_203325.csv,"friction, run 1"
+overload_20261210_204507,overload,2026-12-10T20:45:07,2026-12-10T20:47:04,111,0,0,Overload/overload_20261210_204507.csv,"friction, run 2"
+overload_20261210_205040,overload,2026-12-10T20:50:40,2026-12-10T20:54:43,172,2,0,Overload/overload_20261210_205040.csv,"friction, run 3"
+stable_20261210_205452,stable,2026-12-10T20:54:52,2026-12-10T20:57:47,164,0,0,Stable/stable_20261210_205452.csv,"normal load, run 4"
+stable_20261210_210307,stable,2026-12-10T21:03:07,2026-12-10T21:05:59,160,1,0,Stable/stable_20261210_210307.csv,"normal load, run 5"
+overload_20261210_211118,overload,2026-12-10T21:11:18,2026-12-10T21:15:02,208,1,0,Overload/overload_20261210_211118.csv,"friction, run 4"
+overload_20261210_211903,overload,2026-12-10T21:19:03,2026-12-10T21:22:38,201,1,0,Overload/overload_20261210_211903.csv,"friction, run 5"
